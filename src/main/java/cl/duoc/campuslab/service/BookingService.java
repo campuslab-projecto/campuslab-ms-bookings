@@ -30,23 +30,24 @@ public class BookingService {
 
     private final BookingRepository bookingRepository;
     private final BookingMessageProducer bookingMessageProducer;
+    private final ObjectProvider<BookingKafkaProducer> kafkaProducerProvider;
+    private final ObjectProvider<OccupancyKafkaProducer> occupancyProducerProvider;
 
-    private final ObjectProvider<BookingKafkaProducer>
-            kafkaProducerProvider;
-
-    private final ObjectProvider<OccupancyKafkaProducer>
-            occupancyProducerProvider;
+    // Comunicacion con el microservicio Catalogo
+    private final CatalogClient catalogClient;
 
     public BookingService(
             BookingRepository bookingRepository,
             BookingMessageProducer bookingMessageProducer,
             ObjectProvider<BookingKafkaProducer> kafkaProducerProvider,
-            ObjectProvider<OccupancyKafkaProducer> occupancyProducerProvider
-    ) {
+            ObjectProvider<OccupancyKafkaProducer> occupancyProducerProvider,
+            CatalogClient catalogClient) {
+
         this.bookingRepository = bookingRepository;
         this.bookingMessageProducer = bookingMessageProducer;
         this.kafkaProducerProvider = kafkaProducerProvider;
         this.occupancyProducerProvider = occupancyProducerProvider;
+        this.catalogClient = catalogClient;
     }
 
     // ============================================
@@ -55,12 +56,20 @@ public class BookingService {
 
     public Booking createBooking(Booking booking) {
 
+        if (booking.getQuantity() == null ||
+                booking.getQuantity() < 1) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "La cantidad debe ser mayor o igual a 1"
+            );
+        }
+
         booking.setStatus(BookingStatus.SOLICITADA);
         booking.setBookingDate(LocalDateTime.now());
 
         Booking savedBooking = bookingRepository.save(booking);
 
-        // RabbitMQ: notificacion de creacion.
         BookingEventMessage message = createEventMessage(
                 savedBooking,
                 "BOOKING_CREATED",
@@ -69,7 +78,6 @@ public class BookingService {
 
         bookingMessageProducer.sendEmailMessage(message);
 
-        // Kafka: auditoria y reportes.
         publishKafkaEvent(
                 savedBooking,
                 "BOOKING_CREATED"
@@ -99,8 +107,7 @@ public class BookingService {
 
     public Booking updateStatus(
             Long id,
-            BookingStatus newStatus
-    ) {
+            BookingStatus newStatus) {
 
         Booking booking = getBookingById(id);
 
@@ -111,27 +118,89 @@ public class BookingService {
             );
         }
 
-        // Validar antes de modificar y guardar.
+        BookingStatus previousStatus = booking.getStatus();
+
         validateStatusTransition(
-                booking.getStatus(),
+                previousStatus,
                 newStatus
         );
 
-        booking.setStatus(newStatus);
+        // Reservar stock antes de confirmar aprobacion.
+        boolean stockReservado = false;
 
-        Booking savedBooking = bookingRepository.save(booking);
+        if (newStatus == BookingStatus.APROBADA) {
 
-        // RabbitMQ: mantener notificaciones.
+            validarDatosCatalogo(booking);
+
+            catalogClient.reservarStock(
+                    booking.getId(),
+                    booking.getResourceId(),
+                    booking.getQuantity()
+            );
+
+            stockReservado = true;
+        }
+
+        Booking savedBooking;
+
+        try {
+            booking.setStatus(newStatus);
+
+            savedBooking = bookingRepository.save(booking);
+
+        } catch (RuntimeException exception) {
+
+            booking.setStatus(previousStatus);
+
+            // Compensacion basica si el guardado falla.
+            if (stockReservado) {
+                try {
+                    catalogClient.liberarStock(
+                            booking.getId(),
+                            booking.getResourceId()
+                    );
+                } catch (RuntimeException compensationError) {
+
+                    log.error(
+                            "Compensacion fallida para reserva {}",
+                            booking.getId(),
+                            compensationError
+                    );
+
+                    exception.addSuppressed(compensationError);
+                }
+            }
+
+            throw exception;
+        }
+
+        // Liberar stock al cancelar una reserva aprobada
+        // o al devolver un recurso en uso.
+        boolean cancelarConStock =
+                newStatus == BookingStatus.CANCELADA &&
+                        previousStatus != BookingStatus.SOLICITADA;
+
+        boolean devolverRecurso =
+                newStatus == BookingStatus.DEVUELTA;
+
+        if (cancelarConStock || devolverRecurso) {
+
+            catalogClient.liberarStock(
+                    savedBooking.getId(),
+                    savedBooking.getResourceId()
+            );
+        }
+
+        // Mantener notificaciones RabbitMQ.
         publishStatusEvent(savedBooking);
 
-        // Kafka: historial de cambios.
+        // Mantener auditoria y reportes Kafka.
         publishKafkaEvent(
                 savedBooking,
                 "BOOKING_STATUS_CHANGED"
         );
 
-        // Kafka: cambios de ocupacion.
-        // Solo publicar al entrar o salir de EN_USO.
+        // Cambios de ocupacion.
         if (newStatus == BookingStatus.EN_USO) {
 
             publishOccupancyEvent(
@@ -151,12 +220,43 @@ public class BookingService {
     }
 
     // ============================================
-    // 4. LISTAR RESERVAS
+    // 4. VALIDAR DATOS PARA CATALOGO
+    // ============================================
+
+    private void validarDatosCatalogo(Booking booking) {
+
+        if (booking.getId() == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "La reserva debe tener un ID"
+            );
+        }
+
+        if (booking.getResourceId() == null ||
+                booking.getResourceId().isBlank()) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "La reserva debe indicar un recurso"
+            );
+        }
+
+        if (booking.getQuantity() == null ||
+                booking.getQuantity() < 1) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Cantidad de reserva invalida"
+            );
+        }
+    }
+
+    // ============================================
+    // 5. LISTAR RESERVAS
     // ============================================
 
     public List<Booking> getAllBookings(
-            BookingStatus status
-    ) {
+            BookingStatus status) {
 
         if (status != null) {
             return bookingRepository.findByStatus(status);
@@ -166,7 +266,7 @@ public class BookingService {
     }
 
     // ============================================
-    // 5. PUBLICAR EVENTOS EN RABBITMQ
+    // 6. PUBLICAR EVENTOS RABBITMQ
     // ============================================
 
     private void publishStatusEvent(Booking booking) {
@@ -181,49 +281,37 @@ public class BookingService {
         switch (booking.getStatus()) {
 
             case APROBADA -> {
-
-                // Notificacion de aprobacion.
                 bookingMessageProducer.sendEmailMessage(message);
-
-                // Ticket de preparacion.
                 bookingMessageProducer.sendPrepMessage(message);
             }
 
             case EN_PREPARACION -> {
-
                 bookingMessageProducer.sendPrepMessage(message);
             }
 
             case DEVUELTA -> {
-
-                // Notificacion de devolucion.
                 bookingMessageProducer.sendEmailMessage(message);
-
-                // Generacion del voucher.
                 bookingMessageProducer.sendVoucherMessage(message);
             }
 
             case CANCELADA -> {
-
                 bookingMessageProducer.sendEmailMessage(message);
             }
 
             default -> {
-
                 // Otros estados sin mensajes RabbitMQ.
             }
         }
     }
 
     // ============================================
-    // 6. CREAR MENSAJE PARA RABBITMQ
+    // 7. CREAR MENSAJE RABBITMQ
     // ============================================
 
     private BookingEventMessage createEventMessage(
             Booking booking,
             String type,
-            String message
-    ) {
+            String message) {
 
         String eventId = UUID.randomUUID().toString();
         String traceId = UUID.randomUUID().toString();
@@ -243,13 +331,12 @@ public class BookingService {
     }
 
     // ============================================
-    // 7. PUBLICAR EVENTOS DE RESERVAS EN KAFKA
+    // 8. PUBLICAR EVENTOS DE RESERVAS EN KAFKA
     // ============================================
 
     private void publishKafkaEvent(
             Booking booking,
-            String eventType
-    ) {
+            String eventType) {
 
         BookingKafkaProducer producer =
                 kafkaProducerProvider.getIfAvailable();
@@ -294,13 +381,12 @@ public class BookingService {
     }
 
     // ============================================
-    // 8. PUBLICAR EVENTOS DE OCUPACION EN KAFKA
+    // 9. PUBLICAR EVENTOS DE OCUPACION EN KAFKA
     // ============================================
 
     private void publishOccupancyEvent(
             Booking booking,
-            String eventType
-    ) {
+            String eventType) {
 
         OccupancyKafkaProducer producer =
                 occupancyProducerProvider.getIfAvailable();
@@ -346,13 +432,12 @@ public class BookingService {
     }
 
     // ============================================
-    // 9. VALIDAR TRANSICIONES DE ESTADO
+    // 10. VALIDAR TRANSICIONES DE ESTADO
     // ============================================
 
     private void validateStatusTransition(
             BookingStatus currentStatus,
-            BookingStatus newStatus
-    ) {
+            BookingStatus newStatus) {
 
         if (currentStatus == null || newStatus == null) {
 

@@ -19,6 +19,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Optional;
@@ -48,6 +49,9 @@ class BookingServiceTest {
     @Mock
     private OccupancyKafkaProducer occupancyProducer;
 
+    @Mock
+    private CatalogClient catalogClient;
+
     private BookingService bookingService;
 
     private Booking booking;
@@ -59,13 +63,15 @@ class BookingServiceTest {
                 bookingRepository,
                 bookingMessageProducer,
                 kafkaProducerProvider,
-                occupancyProducerProvider
+                occupancyProducerProvider,
+                catalogClient
         );
 
         booking = new Booking();
         booking.setId(1L);
         booking.setUserEmail("test@campuslab.cl");
         booking.setResourceId("RECURSO-EP6-001");
+        booking.setQuantity(1);
         booking.setStatus(BookingStatus.SOLICITADA);
     }
 
@@ -83,6 +89,7 @@ class BookingServiceTest {
         assertEquals("RECURSO-EP6-001", result.getResourceId());
         assertEquals(BookingStatus.SOLICITADA, result.getStatus());
         assertNotNull(result.getBookingDate());
+        assertEquals(1, result.getQuantity());
 
         ArgumentCaptor<BookingKafkaEvent> captor =
                 ArgumentCaptor.forClass(BookingKafkaEvent.class);
@@ -96,6 +103,7 @@ class BookingServiceTest {
         assertEquals("BOOKING_CREATED", event.eventType());
         assertEquals("SOLICITADA", event.status());
 
+        verifyNoInteractions(catalogClient);
         verifyNoInteractions(occupancyProducer);
     }
 
@@ -105,20 +113,23 @@ class BookingServiceTest {
         when(bookingRepository.save(any(Booking.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
-        when(kafkaProducerProvider.getIfAvailable())
-                .thenReturn(null);
-
         Booking result = bookingService.createBooking(booking);
 
         assertNotNull(result);
         assertEquals("RECURSO-EP6-001", result.getResourceId());
 
-        verify(kafkaProducer, never()).publish(any(BookingKafkaEvent.class));
+        verify(kafkaProducer, never())
+                .publish(any(BookingKafkaEvent.class));
+
+        verifyNoInteractions(catalogClient);
         verifyNoInteractions(occupancyProducer);
     }
 
     @Test
     void updateStatusShouldPreserveResourceIdAndPublishKafkaEvent() {
+
+        booking.setResourceId("1");
+        booking.setQuantity(2);
 
         when(bookingRepository.findById(1L))
                 .thenReturn(Optional.of(booking));
@@ -135,7 +146,11 @@ class BookingServiceTest {
         );
 
         assertEquals(BookingStatus.APROBADA, result.getStatus());
-        assertEquals("RECURSO-EP6-001", result.getResourceId());
+        assertEquals("1", result.getResourceId());
+
+        verify(catalogClient).reservarStock(
+                1L, "1", 2
+        );
 
         ArgumentCaptor<BookingKafkaEvent> captor =
                 ArgumentCaptor.forClass(BookingKafkaEvent.class);
@@ -143,7 +158,7 @@ class BookingServiceTest {
         verify(kafkaProducer).publish(captor.capture());
 
         assertEquals(
-                "RECURSO-EP6-001",
+                "1",
                 captor.getValue().resourceId()
         );
 
@@ -166,9 +181,6 @@ class BookingServiceTest {
         when(bookingRepository.save(any(Booking.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
-        when(kafkaProducerProvider.getIfAvailable())
-                .thenReturn(null);
-
         when(occupancyProducerProvider.getIfAvailable())
                 .thenReturn(occupancyProducer);
 
@@ -186,6 +198,7 @@ class BookingServiceTest {
         assertEquals("OCCUPANCY_STARTED", event.eventType());
         assertEquals("EN_USO", event.status());
 
+        verifyNoInteractions(catalogClient);
         verifyNoInteractions(kafkaProducer);
     }
 
@@ -203,7 +216,10 @@ class BookingServiceTest {
                 )
         );
 
-        verify(bookingRepository, never()).save(any(Booking.class));
+        verify(bookingRepository, never())
+                .save(any(Booking.class));
+
+        verifyNoInteractions(catalogClient);
         verifyNoInteractions(kafkaProducer);
         verifyNoInteractions(occupancyProducer);
     }
@@ -230,5 +246,105 @@ class BookingServiceTest {
                 ResponseStatusException.class,
                 () -> bookingService.getBookingById(99L)
         );
+    }
+
+    // ============================================
+    // PRUEBAS DE INTEGRACION LOGICA CON CATALOGO
+    // ============================================
+
+    @Test
+    void approvalShouldReserveStockBeforeSaving() {
+
+        booking.setResourceId("1");
+        booking.setQuantity(3);
+
+        when(bookingRepository.findById(1L))
+                .thenReturn(Optional.of(booking));
+
+        when(bookingRepository.save(any(Booking.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        bookingService.updateStatus(1L, BookingStatus.APROBADA);
+
+        var order = inOrder(catalogClient, bookingRepository);
+
+        order.verify(catalogClient).reservarStock(1L, "1", 3);
+        order.verify(bookingRepository).save(any(Booking.class));
+
+        assertEquals(BookingStatus.APROBADA, booking.getStatus());
+    }
+
+    @Test
+    void approvalShouldFailWhenCatalogRejectsStock() {
+
+        booking.setResourceId("1");
+
+        when(bookingRepository.findById(1L))
+                .thenReturn(Optional.of(booking));
+
+        doThrow(new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Stock insuficiente"
+        )).when(catalogClient).reservarStock(1L, "1", 1);
+
+        assertThrows(
+                ResponseStatusException.class,
+                () -> bookingService.updateStatus(
+                        1L,
+                        BookingStatus.APROBADA
+                )
+        );
+
+        assertEquals(BookingStatus.SOLICITADA, booking.getStatus());
+
+        verify(bookingRepository, never())
+                .save(any(Booking.class));
+
+        verifyNoInteractions(kafkaProducer);
+        verifyNoInteractions(occupancyProducer);
+        verifyNoInteractions(bookingMessageProducer);
+    }
+
+    @Test
+    void cancellationOfApprovedBookingShouldReleaseStock() {
+
+        booking.setResourceId("1");
+        booking.setStatus(BookingStatus.APROBADA);
+
+        when(bookingRepository.findById(1L))
+                .thenReturn(Optional.of(booking));
+
+        when(bookingRepository.save(any(Booking.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        Booking result = bookingService.updateStatus(
+                1L,
+                BookingStatus.CANCELADA
+        );
+
+        assertEquals(BookingStatus.CANCELADA, result.getStatus());
+
+        verify(catalogClient).liberarStock(1L, "1");
+        verify(catalogClient, never())
+                .reservarStock(any(), any(), any());
+    }
+
+    @Test
+    void cancellationOfRequestedBookingShouldNotReleaseStock() {
+
+        when(bookingRepository.findById(1L))
+                .thenReturn(Optional.of(booking));
+
+        when(bookingRepository.save(any(Booking.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        Booking result = bookingService.updateStatus(
+                1L,
+                BookingStatus.CANCELADA
+        );
+
+        assertEquals(BookingStatus.CANCELADA, result.getStatus());
+
+        verifyNoInteractions(catalogClient);
     }
 }
