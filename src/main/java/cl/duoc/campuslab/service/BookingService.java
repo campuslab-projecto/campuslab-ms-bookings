@@ -105,6 +105,7 @@ public class BookingService {
     // 3. ACTUALIZAR ESTADO DE RESERVA
     // ============================================
 
+    @org.springframework.transaction.annotation.Transactional
     public Booking updateStatus(
             Long id,
             BookingStatus newStatus) {
