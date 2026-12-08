@@ -105,3 +105,8 @@ campuslab:
       email: email.*
       prep: prep.#
       voucher: voucher.*
+
+# Integracion con microservicio Catalog
+catalog:
+  service:
+    url: ${CATALOG_SERVICE_URL:http://localhost:8087}
