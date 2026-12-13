@@ -347,4 +347,34 @@ class BookingServiceTest {
 
         verifyNoInteractions(catalogClient);
     }
+
+    @Test
+    void cancellationShouldPropagateCatalogReleaseFailure() {
+        booking.setResourceId("1");
+        booking.setStatus(BookingStatus.APROBADA);
+
+        when(bookingRepository.findById(1L))
+                .thenReturn(Optional.of(booking));
+
+        when(bookingRepository.save(any(Booking.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        doThrow(new ResponseStatusException(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "Catalog no disponible"
+        )).when(catalogClient).liberarStock(1L, "1");
+
+        assertThrows(
+                ResponseStatusException.class,
+                () -> bookingService.updateStatus(
+                        1L, BookingStatus.CANCELADA)
+        );
+
+        verify(bookingRepository).save(any(Booking.class));
+        verify(catalogClient).liberarStock(1L, "1");
+
+        verifyNoInteractions(bookingMessageProducer);
+        verifyNoInteractions(kafkaProducer);
+        verifyNoInteractions(occupancyProducer);
+    }
 }
