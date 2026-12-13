@@ -18,3 +18,14 @@ Thumbs.db
 # Archivos de claves
 *.pem
 *.key
+
+# Archivos que no deben subirse
+*.tar
+*.bak
+*.bak-*
+target/
+*.pem
+.env
+.env.*
+node_modules/
+
